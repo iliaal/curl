@@ -1560,6 +1560,19 @@ static bool http_exp100_is_selected(struct Curl_easy *data)
   return !!r;
 }
 
+static bool http_exp100_is_automatic(struct Curl_easy *data)
+{
+  if(!http_exp100_is_selected(data) ||
+     Curl_checkheaders(data, STRCONST("Expect")))
+    return FALSE;
+#ifndef CURL_DISABLE_PROXY
+  if(data->conn->bits.origin_is_proxy && data->set.sep_headers &&
+     Curl_checkProxyheaders(data, data->conn, STRCONST("Expect")))
+    return FALSE;
+#endif
+  return TRUE;
+}
+
 /* this returns the socket to wait for in the DO and DOING state for the multi
    interface and then we are always _sending_ a request and thus we wait for
    the single socket to become writable only */
@@ -3880,23 +3893,21 @@ static void http_check_auth_closure(struct Curl_easy *data,
  * request body. Deals with 417 Expectation Failed retries, keep-sending
  * on error, and aborting the send.
  */
-static CURLcode http_handle_send_error(struct Curl_easy *data)
+static CURLcode http_handle_send_error(struct Curl_easy *data, bool retry_417)
 {
   struct connectdata *conn = data->conn;
   struct SingleRequest *k = &data->req;
   CURLcode result = CURLE_OK;
 
-  if(!data->req.authneg && !conn->bits.close &&
+  if(!k->authneg && (!conn->bits.close || retry_417) &&
      !Curl_creader_will_rewind(data)) {
     /*
      * General treatment of errors when about to send data.
      * Including: "417 Expectation Failed", while waiting for
      * 100-continue.
      *
-     * The check for close above is done because if something
-     * else has already deemed the connection to get closed then
-     * something else should have considered the big picture and
-     * we avoid this check.
+     * A 417 retry without the automatic Expect header can use a new
+     * connection. Otherwise, leave a closing connection alone.
      */
 
     switch(data->state.httpreq) {
@@ -3923,10 +3934,12 @@ static CURLcode http_handle_send_error(struct Curl_easy *data)
               return result;
           }
           data->state.disableexpect = TRUE;
-          Curl_req_abort_sending(data);
-          DEBUGASSERT(!data->req.newurl);
-          data->req.newurl = Curl_bufref_dup(&data->state.url);
-          if(!data->req.newurl)
+          result = Curl_req_abort_sending(data);
+          if(result)
+            return result;
+          DEBUGASSERT(!k->newurl);
+          k->newurl = Curl_bufref_dup(&data->state.url);
+          if(!k->newurl)
             return CURLE_OUT_OF_MEMORY;
         }
         else if(data->set.http_keep_sending_on_error) {
@@ -3965,6 +3978,7 @@ static CURLcode http_on_response(struct Curl_easy *data,
   CURLcode result = CURLE_OK;
   struct SingleRequest *k = &data->req;
   bool conn_changed = FALSE;
+  bool retry_417;
 
   (void)buf; /* not used without HTTP2 enabled */
   *pconsumed = 0;
@@ -4025,23 +4039,30 @@ static CURLcode http_on_response(struct Curl_easy *data,
   }
 #endif
 
-  /* Check if this response means the transfer errored. */
-  if(http_should_fail(data, data->req.httpcode)) {
-    failf(data, "The requested URL returned error: %d",
-          k->httpcode);
-    result = CURLE_HTTP_RETURNED_ERROR;
-    goto out;
+  /* Retry before applying fail-on-error when the Expect header can be
+     disabled for the next request. */
+  retry_417 = (k->httpcode == 417) && !k->authneg && !k->newurl &&
+    !Curl_req_done_sending(data) && !Curl_creader_will_rewind(data) &&
+    http_exp100_is_automatic(data);
+
+  if(!retry_417) {
+    /* Check if this response means the transfer errored. */
+    if(http_should_fail(data, k->httpcode)) {
+      failf(data, "The requested URL returned error: %d", k->httpcode);
+      result = CURLE_HTTP_RETURNED_ERROR;
+      goto out;
+    }
+
+    /* Curl_http_auth_act() checks what authentication methods that are
+     * available and decides which one (if any) to use. It will set 'newurl'
+     * if an auth method was picked. */
+    result = Curl_http_auth_act(data);
+    if(result)
+      goto out;
   }
 
-  /* Curl_http_auth_act() checks what authentication methods that are
-   * available and decides which one (if any) to use. It will set 'newurl' if
-   * an auth method was picked. */
-  result = Curl_http_auth_act(data);
-  if(result)
-    goto out;
-
   if(k->httpcode >= 300) {
-    result = http_handle_send_error(data);
+    result = http_handle_send_error(data, retry_417);
     if(result)
       goto out;
   }
